@@ -1,0 +1,65 @@
+// Rechnungen lesen: Text aus Foto (Tesseract) oder PDF (PDF.js). Alles läuft auf dem Gerät, nichts wird verschickt.
+window.Scan=(()=>{
+const base=new URL('lib/',document.baseURI).href,js=u=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=u;s.onload=ok;s.onerror=()=>no(Error('laden'));document.head.append(s)});
+let W,prog=()=>{};
+const simd=()=>{try{return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]))}catch{return false}};
+const worker=()=>W||(W=(async()=>{if(!window.Tesseract)await js(base+'tesseract.min.js');const w=await Tesseract.createWorker('deu',1,{workerPath:base+'worker.min.js',workerBlobURL:false,corePath:base+(simd()?'tesseract-core-simd-lstm.wasm.js':'tesseract-core-lstm.wasm.js'),langPath:base.slice(0,-1),logger:m=>m.status=='recognizing text'&&prog(m.progress)});await w.setParameters({preserve_interword_spaces:'1',tessedit_pageseg_mode:'3'});return w})().catch(e=>{W=null;throw e}));
+// Foto aufbereiten: verkleinern, Schatten ausgleichen
+const prep=(b,rot,max=2300)=>{const k=Math.min(2,max/Math.max(b.width,b.height)),w=Math.round(b.width*k),h=Math.round(b.height*k),q=rot%180!=0,c=document.createElement('canvas');c.width=q?h:w;c.height=q?w:h;const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.translate(c.width/2,c.height/2);x.rotate(rot*Math.PI/180);x.drawImage(b,-w/2,-h/2,w,h);x.setTransform(1,0,0,1,0,0);
+ const s=document.createElement('canvas');s.width=Math.max(8,Math.round(c.width/40));s.height=Math.max(8,Math.round(c.height/40));const y=s.getContext('2d',{willReadFrequently:true});y.imageSmoothingQuality='high';y.drawImage(c,0,0,s.width,s.height);const B=y.getImageData(0,0,s.width,s.height).data,I=x.getImageData(0,0,c.width,c.height),d=I.data,g=(X,Y)=>{const i=(Y*s.width+X)*4;return B[i]*.3+B[i+1]*.59+B[i+2]*.11};
+ for(let Y=0,i=0;Y<c.height;Y++){const v=Math.min(s.height-1.001,Math.max(0,Y/40-.5)),v0=v|0,fv=v-v0;for(let X=0;X<c.width;X++,i+=4){const u=Math.min(s.width-1.001,Math.max(0,X/40-.5)),u0=u|0,fu=u-u0,bg=(g(u0,v0)*(1-fu)+g(u0+1,v0)*fu)*(1-fv)+(g(u0,v0+1)*(1-fu)+g(u0+1,v0+1)*fu)*fv,l=d[i]*.3+d[i+1]*.59+d[i+2]*.11,o=Math.max(0,Math.min(255,(l/Math.max(20,bg)-.45)/.47*255));d[i]=d[i+1]=d[i+2]=o}}
+ x.putImageData(I,0,0);return c};
+// Wörter zu Zeilen ordnen, auch wenn das Blatt leicht schräg liegt. Grosse Lücken werden zu Spalten.
+const lines=ws=>{const SL=ws.filter(w=>w.s!=null).map(w=>w.s).sort((a,b)=>a-b);ws=ws.filter(w=>w.t.trim());if(!ws.length)return[];const hs=ws.map(w=>w.h).sort((a,b)=>a-b),mh=hs[hs.length>>1];const a=SL.length?SL[SL.length>>1]:0;
+ const L=[];ws.map(w=>({...w,Y:w.y+w.h/2-a*(w.x+w.w/2)})).sort((p,q)=>p.Y-q.Y).forEach(w=>{const l=L.find(l=>Math.abs(l.Y-w.Y)<Math.max(mh*.55,Math.min(w.h,l.w[0].h)*.5));if(l){l.w.push(w);l.Y+=(w.Y-l.Y)/l.w.length}else L.push({Y:w.Y,w:[w]})});
+ return L.sort((p,q)=>p.Y-q.Y).map(l=>{l.w.sort((p,q)=>p.x-q.x);let s='';l.w.forEach((w,i)=>{const p=l.w[i-1];s+=(p?(w.x-p.x-p.w>mh*1.15?'\t':' '):'')+w.t});return s})};
+const ocr=async(b,rot=0)=>{const w=await worker(),{data}=await w.recognize(prep(b,rot),{},{blocks:true}),ws=[],dir=[0,0,0,0];
+ // Leserichtung: rechts, unten, links, oben. Gedrehte Fotos werden so ohne zweiten Durchgang verstanden.
+ (data.blocks||[]).forEach(B=>B.paragraphs.forEach(P=>P.lines.forEach(l=>{const G=l.words.filter(z=>z.confidence>25);G.forEach((z,i)=>{const q=G[i-1];if(q){const dx=z.bbox.x0+z.bbox.x1-q.bbox.x0-q.bbox.x1,dy=z.bbox.y0+z.bbox.y1-q.bbox.y0-q.bbox.y1;dir[Math.abs(dx)>=Math.abs(dy)?(dx>0?0:2):(dy>0?1:3)]++}const a=z.bbox;ws.push({t:z.text,c:z.confidence,x:a.x0,y:a.y0,w:a.x1-a.x0,h:a.y1-a.y0,q})})})));
+ const D=dir.indexOf(Math.max(...dir));ws.forEach(z=>{const{x,y,w,h}=z;if(D==1)Object.assign(z,{x:y,y:-x-w,w:h,h:w});if(D==2)Object.assign(z,{x:-x-w,y:-y-h});if(D==3)Object.assign(z,{x:-y-h,y:x,w:h,h:w})});
+ // Schräglage aus langen Zeilen schätzen
+ (data.blocks||[]).forEach(B=>B.paragraphs.forEach(P=>P.lines.forEach(l=>{const a=l.words[0]?.bbox,e=l.words.at(-1)?.bbox;if(!a||l.words.length<3)return;let dx=(e.x0+e.x1-a.x0-a.x1)/2,dy=(e.y0+e.y1-a.y0-a.y1)/2;if(D==1)[dx,dy]=[dy,-dx];if(D==2)[dx,dy]=[-dx,-dy];if(D==3)[dx,dy]=[-dy,dx];if(dx>200)ws.push({t:'',s:dy/dx,w:0,h:0,x:0,y:0})})));
+ const o={L:lines(ws),good:ws.filter(z=>z.c>70&&/^[A-Za-zÄÖÜäöü]{4,}/.test(z.t)).length};if(!rot&&o.good<9){const p=await ocr(b,180);if(p.good>o.good)return p}return o};
+const pdf=async f=>{const P=await import(base+'pdf.min.js');P.GlobalWorkerOptions.workerSrc=base+'pdf.worker.min.js';const d=await P.getDocument({data:await f.arrayBuffer(),isEvalSupported:false}).promise,R=[];
+ for(let i=1;i<=Math.min(d.numPages,4);i++){const p=await d.getPage(i),v=p.getViewport({scale:2.4}),c=document.createElement('canvas');c.width=v.width;c.height=v.height;await p.render({canvasContext:c.getContext('2d'),viewport:v}).promise;const t=await p.getTextContent(),ws=t.items.filter(z=>z.str?.trim()).map(z=>({t:z.str,x:z.transform[4],y:-z.transform[5]-z.height,w:z.width,h:z.height||9}));R.push({c,L:ws.length>12?lines(ws):null})}return R};
+// ---------- Text verstehen ----------
+const MO={januar:1,februar:2,märz:3,maerz:3,april:4,mai:5,juni:6,juli:7,august:8,september:9,oktober:10,november:11,dezember:12};
+const AM=/(?<![\d.,'’])-?(\d{1,3}(?:[’'`´‘ ]\d{3})+|\d+)[.,]\s?(\d{2}|[-–—]{1,2})(?![\d.,]*\d)/g;
+const amts=l=>[...l.replace(/\d{1,2}\.\s?\d{1,2}\.\s?(\d{4}|\d{2})\b/g,' # ').replace(/\d+([.,]\d+)?\s?%/g,' # ').matchAll(AM)].map(m=>({r:+m[1].replace(/\D/g,'')*100+(/\d/.test(m[2])?+m[2]:0),neg:m[0][0]=='-'})).filter(a=>a.r>0&&a.r<1e9);
+const dates=l=>{const D=[];for(const m of l.matchAll(/(?<!\d)(\d{1,2})[., ]\s?(\d{1,2})[.,]\s?(20\d\d|\d\d)(?!\d)/g))D.push([+m[1],+m[2],+m[3]]);for(const m of l.toLowerCase().matchAll(/(\d{1,2})\.?\s+(januar|februar|märz|maerz|april|mai|juni|juli|august|september|oktober|november|dezember)\s+(20\d\d)/g))D.push([+m[1],MO[m[2]],+m[3]]);return D.map(([d,m,y])=>[d,m,y<100?2000+y:y]).filter(([d,m,y])=>d>0&&d<32&&m>0&&m<13&&y>2009&&y<2060).map(([d,m,y])=>`${String(d).padStart(2,'0')}.${String(m).padStart(2,'0')}.${y}`)};
+const okIban=x=>{const t=x.replace(/\s/g,'').toUpperCase();if(!/^(CH|LI)\d{2}[0-9A-Z]{17}$/.test(t))return false;let m=0;for(const c of t.slice(4)+t.slice(0,4))for(const z of String(parseInt(c,36)))m=(m*10+ +z)%97;return m==1};
+const CO=/\b(AG|GmbH|SA|Sàrl|Sagl|KlG|KIG|Genossenschaft|Stiftung|Verein|Stadtwerke|Gemeindewerke|Elektrizitätswerk|Gemeinde|Einwohnergemeinde|Stadt|& Co\.?|& Söhne|& Sohn)(?![\wäöü])/;
+const clean=s=>s.replace(/\t/g,' ').replace(/\s+/g,' ').replace(/^[\s|:;,.\-–—_*•©®"']+|[\s|:;,\-–—_*"']+$/g,'').trim();
+const parse=(L,own='')=>{L=L.map(l=>l.replace(/[|]/g,'\t').replace(/\s*\t\s*/g,'\t').trim()).filter(Boolean);const low=L.map(l=>l.toLowerCase());
+ // Betrag
+ const C=[];L.forEach((l,i)=>{const t=low[i];let s=0;if(/zu bezahlen|zu zahlen|rechnungsbetrag|rechnungstotal|gesamtbetrag|gesamttotal|endbetrag|total\s*(chf|fr)|zahlbetrag|zahlungsbetrag|betrag inkl|total inkl|fälliger betrag|offener betrag|total rechnung|rechnung total|totalbetrag/.test(t))s=10;else if(/\btotal\b|\bsumme\b|\bsaldo\b/.test(t))s=6;else if(/\bbetrag\b|\bchf\b/.test(t))s=1;
+  if(/sub\s?total|zwischen|exkl|netto|ohne mwst|übertrag|vorauszahl|akonto|skonto|rabatt|einzelpreis/.test(t))s-=8;if(/mwst|mehrwertsteuer/.test(t)&&!/inkl/.test(t))s-=4;
+  let a=amts(l),j=i;if(!a.length&&s>=6)for(j=i+1;j<=i+2&&j<L.length&&!a.length;j++)a=amts(L[j]);if(!a.length)return;a.forEach((x,k)=>C.push({r:x.r,s:s+(k==a.length-1?1:0)-(x.neg?9:0),i}))});
+ const cnt=r=>C.filter(c=>c.r==r).length;let top=C.sort((a,b)=>b.s-a.s||b.r-a.r)[0],sure=0;
+ if(top&&top.s<6){const m=C.filter(c=>c.s>-6).sort((a,b)=>b.r-a.r)[0];top=m||top}else if(top)sure=1;
+ // Kontrolle: Netto plus MWST gibt Total?
+ if(top){const R=[...new Set(C.map(c=>c.r))];if(R.some(a=>a<top.r&&a>top.r*.85&&R.some(b=>b<a&&Math.abs(a+b-top.r)<=4)))sure=2;else if(cnt(top.r)>1&&sure)sure=2}
+ // Datum
+ let d='';const bad=/fällig|zahlbar|bis\s+\d|lieferung|leistung|ausführung|periode|zeitraum|abrechnung|valuta|bestell/;const DD=L.flatMap((l,i)=>dates(l).map((x,k)=>({x,s:(/rechnungsdatum|rechnung vom|faktura-?datum/.test(low[i])?10:/\bdatum\b/.test(low[i])?6:/\bden\b|,\s*\d/.test(low[i])?4:0)-(bad.test(low[i])&&!/rechnungsdatum/.test(low[i])?6:0)-k-i/100})));let ds=0;if(DD.length){const z=DD.sort((a,b)=>b.s-a.s)[0];d=z.x;ds=z.s>2}
+ // Rechnungsnummer
+ let no='';for(const re of[/rechnungs?[\s-]*(?:nr|nummer|no|n°)[.:]*\s*([a-z]{0,4}[\s-]?\d[\w\-\/.]{2,})/i,/(?:faktura|beleg)[\s-]*(?:nr|nummer)?[.:]*\s*([a-z]{0,4}-?\d[\w\-\/.]{2,})/i,/\brechnung\s*(?:nr\.?|no\.?|:)?\s*([a-z]{0,4}-?\d[\w\-\/]{2,})(?!\.\d)/i]){for(const l of L){const m=l.replace(/\t/g,' ').match(re);if(m&&!dates(m[1]).length){no=m[1].replace(/[.\s]+$/,'');break}}if(no)break}
+ if(!no){const i=low.findIndex(l=>/(rechnungs?|faktura)[\s-]*(nr|nummer)/.test(l));if(i>=0&&L[i+1]){const k=L[i].split('\t').findIndex(c=>/(rechnungs?|faktura)[\s-]*(nr|nummer)/i.test(c)),z=(L[i+1].split('\t')[k]||'').match(/^[\w\-\/.]*\d[\w\-\/.]*$/);if(z)no=z[0]}}
+ if(!no){const i=low.findIndex(l=>/^rechnung$/.test(l)),z=i<0?'':[L[i-1],L[i+1]].find(x=>/^[A-Z]{0,3}-?\d[\d\-\/.]{2,}$/.test(x||'')&&!dates(x).length);if(z)no=z}
+ // IBAN
+ const ib=(L.join(' ').replace(/[^\w]/g,'').match(/CH\d{2}\d{5}[0-9A-Z]{12}/)||[''])[0].replace(/(.{4})(?=.)/g,'$1 ').replace(/^.*$/,x=>x&&okIban(x)?x:'');
+ // Absender
+ const ow=[own.toLowerCase().split(',')[0].trim()].filter(x=>x.length>4);let from='';const F=[];L.forEach((l,i)=>l.split('\t').forEach(z=>z.split(/\s[·•‧]\s|,\s(?=[A-ZÄÖÜ])/).forEach(p=>{p=clean(p);const m=p.match(CO);if(!m||p.length>70||/post ch ag|die post|postfinance|\bubs\b|bank|raiffeisen|versicherungsnummer/i.test(p)||ow.some(o=>p.toLowerCase().includes(o)))return;p=clean(p.replace(/^(p\.?\s?p\.?|a-post|b-post)\s*/i,'').replace(/^(ch-?)?\d{4}\s+[A-ZÄÖÜ][\wäöüéè.]+\s+(?=[A-ZÄÖÜ])/,''));const w=p.match(/^(.*?(?:AG|GmbH|SA|Sàrl|Sagl|KlG|Genossenschaft|& Söhne|& Sohn|& Co\.?))(?![\wäöü])/);if(w)p=w[1];if(p.split(' ').length>7||p.length<4)return;F.push({p,s:(m[1]=='Stadt'||m[1]=='Gemeinde'||m[1]=='Verein'?0:4)-i/L.length*3})})));
+ F.forEach(f=>f.s+=F.filter(g=>g.p==f.p).length);if(F.length)from=F.sort((a,b)=>b.s-a.s)[0].p;
+ const web=L.join(' ').match(/(?:www\.|@)([a-z0-9][a-z0-9-]{2,})\.(?:ch|com|swiss)/i);let fs=F.length?1:0;if(!from){from=web?web[1][0].toUpperCase()+web[1].slice(1):clean((L.find(l=>/[A-Za-zÄÖÜäöü]{4}/.test(l)&&!/rechnung|datum|seite/i.test(l))||'').split('\t')[0]).slice(0,50)}
+ // Wofür
+ let txt='';const cut=s=>clean(s).slice(0,70);const K=/^(arbeiten|betreff|betrifft|leistung(?:en)?|bezeichnung|auftrag|projekt)\s*[:\t]\s*(.{4,})/i;for(let i=0;i<L.length&&!txt;i++){const m=L[i].match(K);if(m&&!/betrag|preis|menge|anzahl|total|chf/i.test(m[2])&&/[a-zäöü]{4}/i.test(m[2])){txt=cut(m[2].split('\t')[0]);const n=L[i+1];if(/^arbeiten/i.test(L[i])&&n&&!/\t/.test(n)&&!amts(n).length&&n.length<45)txt=cut(txt+', '+n)}}
+ if(!txt){const h=low.findIndex(l=>/beschreibung|bezeichnung|leistung|artikel|position|menge|anzahl/.test(l)&&/betrag|preis|total|chf/.test(l)),z=L.slice(h+1).find((l,i)=>/[A-Za-zÄÖÜäöü]{4}/.test(l)&&amts(l).length&&!/total|mwst|mehrwert|betrag|rechnung|skonto|rabatt|rundung|iban/i.test(l));if(z)txt=cut(z.split('\t').find(c=>/[A-Za-zÄÖÜäöü]{4}/.test(c))?.replace(AM,'')||'')}
+  const pos=L.filter(l=>/[A-Za-zÄÖÜäöü]{4}/.test(l)&&amts(l).length&&!/total|mwst|mehrwert|iban|rechnung/i.test(l)).join(' ');
+ return{pos,from,no,d,txt,r:top?.r||0,iban:ib,sure:{r:sure,d:ds,from:fs},cur:/\b(EUR|Euro|€)/.test(L.join(' '))&&!/\bCHF\b|\bFr\./.test(L.join(' '))?'EUR':'CHF',all:L.join('\n')}};
+// Swico-Angaben im QR-Code: Rechnungsnummer (10) und Datum (11)
+const swico=t=>{const s=t.split(/\r?\n/).find(l=>l.startsWith('//S1/'));if(!s)return{};const g=k=>(s.match(new RegExp('/'+k+'/((?:\\\\.|[^/])*)'))||[])[1]?.replace(/\\(.)/g,'$1')||'',x=g('11');return{no:g('10'),d:/^\d{6}$/.test(x)?`${x.slice(4)}.${x.slice(2,4)}.20${x.slice(0,2)}`:''}};
+const thumb=b=>{const k=Math.min(1,1100/Math.max(b.width,b.height)),c=document.createElement('canvas');c.width=b.width*k;c.height=b.height*k;c.getContext('2d').drawImage(b,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.72)};
+return{parse,swico,okIban,async read(files,{qr,own,say}){let q='',L=[],pics=[],good=99;
+ for(const[i,f]of files.entries()){const pre=files.length>1?`Seite ${i+1} von ${files.length}: `:'';say(pre+'QR-Code wird gesucht …');let P;if(f.type=='application/pdf'||/\.pdf$/i.test(f.name))P=await pdf(f);else P=[{c:await createImageBitmap(f),L:null}];
+  for(const p of P){pics.push(thumb(p.c));const t=await qr(p.c).catch(()=>'');q=q||t;if(!p.L){prog=x=>say(pre+`Text wird gelesen … ${Math.round(x*100)} %`);say(pre+'Text wird gelesen …');try{const o=await ocr(p.c);p.L=o.L;good=Math.min(good,Math.max(o.good,t?20:0))}catch(e){if(!t&&!q)throw e;p.L=[]}}L.push(...p.L)}}
+ return{qr:q,pics,good,...parse(L,own)}}}})();
